@@ -1,6 +1,7 @@
 """YenPUs Python SDK — Distributed mobile training."""
 
 from yenpus._version import __version__
+from yenpus.adapter import Adapter
 from yenpus.auth import AuthManager
 from yenpus.config import Config, set_config
 from yenpus.exceptions import (
@@ -14,9 +15,13 @@ from yenpus.exceptions import (
     YenPUsError,
 )
 from yenpus.hub_client import HubClient, HubWebSocket
+from yenpus.job import Job
 
 __all__ = [
     "__version__",
+    "init",
+    "Job",
+    "Adapter",
     "Config",
     "AuthManager",
     "HubClient",
@@ -30,6 +35,9 @@ __all__ = [
     "HubConnectionError",
     "ConfigError",
     "set_config",
+    "get_auth_manager",
+    "get_hub_client",
+    "get_hub_ws",
 ]
 
 # Global SDK state
