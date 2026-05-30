@@ -133,19 +133,23 @@ class Job:
     ) -> Adapter:
         """Run training for *rounds* federated rounds.
 
-        In Phase 1 this executes a **local simulation** of the training loop
-        (no Hub or device dependency). Real gradient computation + DP noise
-        will be wired in Phase 2 (LocalTrainer) and Phase 4 (Hub).
+        For ``distilgpt2`` / ``gpt2`` models, runs a **real** local training
+        loop (HuggingFace + PEFT LoRA) and communicates with the local Hub
+        for gradient aggregation.
+
+        For all other models, executes a Phase 1 simulation stub until
+        their full training path is wired in Phase 5.
 
         Args:
             rounds: Number of federated rounds to run.
-            epochs_per_round: Local epochs per round.
+            epochs_per_round: Local training epochs per round.
             callback: Optional callable invoked after each round::
 
                 callback(round_num, loss, epsilon_remaining)
 
         Returns:
-            :class:`~yenpus.adapter.Adapter` with training metadata.
+            :class:`~yenpus.adapter.Adapter` with training metadata and
+            real LoRA weight tensors (for Phase 2 models).
 
         Raises:
             ConfigError: If :func:`yenpus.init` was not called first.
@@ -158,31 +162,138 @@ class Job:
         if rounds <= 0:
             raise JobError(f"rounds must be > 0, got {rounds}")
 
-        logger.info(
-            "Starting job %s | model=%s | rounds=%d | ε=%.2f | mode=%s",
-            self.job_id, self.model, rounds, self.epsilon, self.mode,
+        # Resolve HF model ID (registry or BYOM)
+        hf_model_id = self.model_config.hf_id if self.model_config else self.model
+
+        # Phase 2: real training path for supported demo models
+        PHASE2_REAL_MODELS = {"distilgpt2", "gpt2", "gpt2-medium", "gpt2-large"}
+        use_real_trainer = (
+            hf_model_id in PHASE2_REAL_MODELS or self.model in PHASE2_REAL_MODELS
         )
 
-        epsilon_per_round = self.epsilon / rounds
-        epsilon_spent = 0.0
-        start_time = time.time()
+        logger.info(
+            "Starting job %s | model=%s | rounds=%d | ε=%.2f | mode=%s | real_trainer=%s",
+            self.job_id, self.model, rounds, self.epsilon, self.mode, use_real_trainer,
+        )
 
         print(f"\n🚀  YenPUs Training  [{self.job_id}]")
         print(f"    model   : {self.model}")
         print(f"    dataset : {self.dataset}")
         print(f"    rounds  : {rounds}  |  ε budget : {self.epsilon}  |  mode : {self.mode}")
         print(f"    LoRA    : rank={self.rank}, alpha={self.alpha}")
+        if use_real_trainer:
+            print(f"    backend : real (LocalTrainer + Hub)")
+        else:
+            print(f"    backend : stub (Phase 1 simulation)")
         print()
 
+        if use_real_trainer:
+            return await self._train_real(
+                hf_model_id=hf_model_id,
+                rounds=rounds,
+                epochs_per_round=epochs_per_round,
+                callback=callback,
+            )
+        else:
+            return await self._train_stub(
+                hf_model_id=hf_model_id,
+                rounds=rounds,
+                epochs_per_round=epochs_per_round,
+                callback=callback,
+            )
+
+    async def _train_real(
+        self,
+        hf_model_id: str,
+        rounds: int,
+        epochs_per_round: int,
+        callback: Optional[Callable],
+    ) -> Adapter:
+        """Real training path: LocalTrainer + RoundManager + Hub."""
+        import asyncio as _asyncio
+        from yenpus.config import get_config
+        from yenpus.trainer import GradientExtractor, LocalTrainer, RoundManager
+
+        loop = _asyncio.get_running_loop()
+        config = get_config()
+
+        trainer = LocalTrainer(
+            model_id=hf_model_id,
+            data_dir=self.dataset,
+            rank=self.rank,
+            alpha=self.alpha,
+            target_modules=self.target_modules,
+            seed=self.seed,
+        )
+
+        print("    Loading model (first run downloads weights) ...")
+        await loop.run_in_executor(None, trainer.load_model)
+        print("    Model ready ✓\n")
+
+        extractor = GradientExtractor()
+        round_manager = RoundManager(
+            trainer=trainer,
+            extractor=extractor,
+            hub_url=config.hub_url,
+            job_id=self.job_id,
+        )
+
+        epsilon_per_round = self.epsilon / rounds
+        epsilon_spent = 0.0
+        start_time = time.time()
+
         for round_num in range(1, rounds + 1):
-            # ── Phase 1 stub ─────────────────────────────────────────────
-            # Simulate one training round with a realistic progress display.
-            # Phase 2 will replace this with LocalTrainer.train_epoch().
-            await asyncio.sleep(0.05)   # simulate I/O
+            round_result = await round_manager.run_round(
+                round_num=round_num,
+                epochs_per_round=epochs_per_round,
+            )
+            epsilon_spent += epsilon_per_round
+            epsilon_remaining = max(0.0, self.epsilon - epsilon_spent)
+            elapsed = time.time() - start_time
 
-            # Simulated loss that decreases over rounds
+            print(
+                f"  Round {round_num:>3}/{rounds}  "
+                f"loss={round_result.loss:.4f}  "
+                f"ε_spent={epsilon_spent:.4f}  "
+                f"ε_left={epsilon_remaining:.4f}  "
+                f"grads={round_result.gradients_sent}  "
+                f"[{elapsed:.1f}s]"
+            )
+
+            if callback is not None:
+                callback(round_num, round_result.loss, epsilon_remaining)
+
+        print(f"\n✅  Training complete in {time.time() - start_time:.1f}s")
+
+        adapter = Adapter(
+            job_id=self.job_id,
+            model_id=hf_model_id,
+            model_name=self.model,
+            rounds_completed=rounds,
+            epsilon_used=round(epsilon_spent, 6),
+            rank=self.rank,
+            alpha=self.alpha,
+            created_at=datetime.utcnow(),
+            weights=trainer.get_lora_weights(),  # real LoRA tensors
+        )
+        logger.info("Job %s finished (real). Adapter has %d weight tensors.", self.job_id, len(adapter.weights))
+        return adapter
+
+    async def _train_stub(
+        self,
+        hf_model_id: str,
+        rounds: int,
+        epochs_per_round: int,
+        callback: Optional[Callable],
+    ) -> Adapter:
+        """Phase 1 stub path: simulated loss, no real training."""
+        epsilon_per_round = self.epsilon / rounds
+        epsilon_spent = 0.0
+        start_time = time.time()
+
+        for round_num in range(1, rounds + 1):
+            await asyncio.sleep(0.05)
             loss = 2.5 * (0.85 ** (round_num - 1)) + 0.1
-
             epsilon_spent += epsilon_per_round
             epsilon_remaining = max(0.0, self.epsilon - epsilon_spent)
             elapsed = time.time() - start_time
@@ -200,20 +311,18 @@ class Job:
 
         print(f"\n✅  Training complete in {time.time() - start_time:.1f}s")
 
-        # Build and return Adapter
         adapter = Adapter(
             job_id=self.job_id,
-            model_id=self.model_config.hf_id if self.model_config else self.model,
+            model_id=hf_model_id,
             model_name=self.model,
             rounds_completed=rounds,
             epsilon_used=round(epsilon_spent, 6),
             rank=self.rank,
             alpha=self.alpha,
             created_at=datetime.utcnow(),
-            weights={},   # Phase 2 will populate real LoRA weight tensors
+            weights={},
         )
-
-        logger.info("Job %s finished. Adapter ready.", self.job_id)
+        logger.info("Job %s finished (stub).", self.job_id)
         return adapter
 
     # ------------------------------------------------------------------ #
