@@ -25,16 +25,17 @@ class RoundResult:
     steps: int
     gradients_sent: int       # number of LoRA gradient tensors uploaded
     gradients_received: int   # number of gradient tensors returned by Hub
+    epsilon_spent: float = 0.0      # cumulative DP ε spent (if DP enabled)
+    compression_ratio: float = 1.0  # gradient byte reduction (if compression enabled)
 
 
 class RoundManager:
     """Orchestrates federated training rounds between :class:`LocalTrainer` and the Hub.
 
-    Handles:
-    - Wrapping sync trainer calls in ``asyncio.run_in_executor``
-    - Gradient serialisation / deserialisation
-    - HTTP upload to Hub and receipt of aggregated gradients
-    - Applying returned gradients back to the model before ``optimizer.step()``
+    Pipeline per round::
+
+        train → extract → [DP noise] → [compress] → POST → GET → [decompress]
+              → apply gradients → optimizer.step()
 
     Args:
         trainer: An initialised (``load_model()`` called) :class:`LocalTrainer`.
@@ -42,6 +43,12 @@ class RoundManager:
         hub_url: Base URL of the local Hub server (e.g. ``"http://localhost:8000"``).
         job_id: Job identifier for Hub correlation.
         client_id: Unique client identifier (auto-generated UUID if ``None``).
+        dp_engine: Optional :class:`DPEngine` — when set, adds Gaussian noise
+                   to extracted gradients before upload.
+        compressor: Optional :class:`Compressor` — when set, top-k+INT8 compresses
+                    gradients. The Hub receives compressed payloads.
+        hyper_encoder: Optional :class:`HyperEncoder` — when set, projects gradients
+                       through a random linear encoder before DP (BFSI mode).
     """
 
     def __init__(
@@ -51,12 +58,20 @@ class RoundManager:
         hub_url: str,
         job_id: str,
         client_id: Optional[str] = None,
+        dp_engine: Optional[object] = None,
+        compressor: Optional[object] = None,
+        hyper_encoder: Optional[object] = None,
     ) -> None:
         self.trainer = trainer
         self.extractor = extractor
         self.hub_url = hub_url.rstrip("/")
         self.job_id = job_id
         self.client_id = client_id or uuid.uuid4().hex[:12]
+        self.dp_engine = dp_engine
+        self.compressor = compressor
+        self.hyper_encoder = hyper_encoder
+        # Shape map for HyperFL decode (since encoder flattens)
+        self._original_shapes: Dict[str, tuple] = {}
 
     # ------------------------------------------------------------------ #
     # Public API                                                            #
@@ -90,36 +105,77 @@ class RoundManager:
         """
         loop = asyncio.get_running_loop()
 
-        # Step 1 — local training (sync, run in thread pool)
+        # Step 1 — local training (sync, in executor)
         train_fn = functools.partial(self.trainer.train_one_epoch, epoch=round_num)
         training_result = await loop.run_in_executor(None, train_fn)
 
-        # Step 2 — extract gradients
+        # Step 2 — extract LoRA gradients
         grads: Dict[str, torch.Tensor] = self.extractor.extract(self.trainer.model)
-        serialized = self.extractor.serialize(grads)
+        # Remember original shapes for HyperFL decode
+        for name, g in grads.items():
+            self._original_shapes[name] = tuple(g.shape)
 
-        # Step 3 — upload to Hub
-        await self._upload_gradients(round_num=round_num, serialized=serialized)
+        # Step 3 — optional HyperFL encoding (BFSI mode)
+        if self.hyper_encoder is not None:
+            grads = self.hyper_encoder.encode(grads)
 
-        # Step 4 — fetch aggregated gradients
-        aggregated_serialized = await self._fetch_aggregated(round_num=round_num)
-        recovered = self.extractor.deserialize(aggregated_serialized)
+        # Step 4 — optional DP noise
+        epsilon_spent = 0.0
+        if self.dp_engine is not None:
+            grads = self.dp_engine.add_noise(grads)
+            epsilon_spent = self.dp_engine.get_budget().epsilon_spent
 
-        # Step 5 — apply Hub-returned gradients to model
+        # Step 5 — serialise (with optional compression)
+        compression_ratio = 1.0
+        if self.compressor is not None:
+            from yenpus.privacy.compressor import compressed_to_dict
+            compressed = self.compressor.compress_dict(grads)
+            serialized = {name: compressed_to_dict(c) for name, c in compressed.items()}
+            compression_ratio = sum(c.compression_ratio for c in compressed.values()) / len(compressed)
+            payload_envelope = {"format": "topk_int8", "tensors": serialized}
+        else:
+            serialized = self.extractor.serialize(grads)
+            payload_envelope = {"format": "raw_b64", "tensors": serialized}
+
+        # Step 6 — upload to Hub
+        await self._upload_gradients(round_num=round_num, payload=payload_envelope)
+
+        # Step 7 — fetch aggregated gradients
+        recovered_envelope = await self._fetch_aggregated(round_num=round_num)
+        recovered_format = recovered_envelope.get("format", "raw_b64")
+        recovered_tensors = recovered_envelope["tensors"]
+
+        if recovered_format == "topk_int8":
+            from yenpus.privacy.compressor import dict_to_compressed
+            recovered = {
+                name: self.compressor.decompress(dict_to_compressed(d))
+                for name, d in recovered_tensors.items()
+            }
+        else:
+            recovered = self.extractor.deserialize(recovered_tensors)
+
+        # Step 8 — optional HyperFL decode (reshape back to original)
+        if self.hyper_encoder is not None:
+            recovered = self.hyper_encoder.decode(recovered)
+            # Re-shape flattened decoder output back to original
+            recovered = {
+                name: t.reshape(self._original_shapes[name])
+                for name, t in recovered.items()
+            }
+
+        # Step 9 — apply Hub-returned gradients to model
         self.extractor.apply_gradients(self.trainer.model, recovered)
 
-        # Step 6 — optimizer step (sync, in executor)
+        # Step 10 — optimizer step
         await loop.run_in_executor(None, self.trainer.optimizer.step)
-
-        # Step 7 — reset gradients for next round
         await loop.run_in_executor(
             None,
             functools.partial(self.trainer.optimizer.zero_grad, set_to_none=False),
         )
 
         logger.info(
-            "Round %d complete — loss=%.4f, grads sent=%d, received=%d",
-            round_num, training_result.loss, len(grads), len(recovered),
+            "Round %d complete — loss=%.4f, grads sent=%d, ε=%.4f, comp=%.1f×",
+            round_num, training_result.loss, len(grads), epsilon_spent, compression_ratio,
         )
 
         return RoundResult(
@@ -128,21 +184,35 @@ class RoundManager:
             steps=training_result.steps,
             gradients_sent=len(grads),
             gradients_received=len(recovered),
+            epsilon_spent=epsilon_spent,
+            compression_ratio=compression_ratio,
         )
 
     # ------------------------------------------------------------------ #
     # Private helpers                                                       #
     # ------------------------------------------------------------------ #
 
-    async def _upload_gradients(self, round_num: int, serialized: dict) -> None:
-        """POST serialised gradients to the Hub.
+    async def _upload_gradients(self, round_num: int, payload: dict) -> None:
+        """POST gradient payload to the Hub.
 
         Endpoint: ``POST /rounds/{job_id}/submit``
+
+        Args:
+            round_num: Current round number.
+            payload: Either a flat dict (legacy raw_b64) or an envelope with
+                     ``{"format": "topk_int8" | "raw_b64", "tensors": {...}}``.
         """
+        # Backward-compat: if caller passed a tensor-dict directly, wrap it.
+        if "format" in payload and "tensors" in payload:
+            envelope = payload
+        else:
+            envelope = {"format": "raw_b64", "tensors": payload}
+
         body = {
             "round_num": round_num,
             "client_id": self.client_id,
-            "gradients": serialized,
+            "format": envelope["format"],
+            "gradients": envelope["tensors"],
         }
         try:
             async with httpx.AsyncClient(
@@ -162,7 +232,10 @@ class RoundManager:
                 f"Hub returned {exc.response.status_code} on submit: {exc.response.text}"
             ) from exc
 
-        logger.debug("Uploaded %d gradient tensors to Hub (round %d).", len(serialized), round_num)
+        logger.debug(
+            "Uploaded %d gradient tensors to Hub (round %d, format=%s).",
+            len(envelope["tensors"]), round_num, envelope["format"],
+        )
 
     async def _fetch_aggregated(self, round_num: int) -> dict:
         """GET aggregated gradients from the Hub.
@@ -195,4 +268,7 @@ class RoundManager:
             "Received aggregated gradients from Hub (round %d, clients=%d).",
             round_num, data.get("num_clients", 1),
         )
-        return data["gradients"]
+        return {
+            "format": data.get("format", "raw_b64"),
+            "tensors": data["gradients"],
+        }

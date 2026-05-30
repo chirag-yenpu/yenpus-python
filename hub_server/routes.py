@@ -14,20 +14,18 @@ router = APIRouter()
 # Pydantic schemas                                                      #
 # ------------------------------------------------------------------ #
 
-class TensorPayload(BaseModel):
-    """Serialised single gradient tensor."""
-    data: str           # base64-encoded float32 bytes
-    shape: List[int]
-    dtype: str = "float32"
-
-
 class GradientSubmission(BaseModel):
-    """Client gradient upload body."""
+    """Client gradient upload body.
+
+    The ``gradients`` dict is opaque to the Hub — its schema is determined
+    by the ``format`` field (``raw_b64`` for plain float32 base64,
+    ``topk_int8`` for compressed payloads). The Hub stores and returns
+    them unchanged.
+    """
     round_num: int
     client_id: str
-    gradients: Dict[str, TensorPayload]
-    # keys = full PEFT param names, e.g.:
-    # "base_model.model.transformer.h.0.attn.c_attn.lora_A.default.weight"
+    format: str = "raw_b64"   # "raw_b64" | "topk_int8"
+    gradients: Dict[str, Dict[str, Any]]
 
 
 class SubmitResponse(BaseModel):
@@ -41,7 +39,8 @@ class AggregationResult(BaseModel):
     """Hub response containing (aggregated) gradients."""
     round_num: int
     job_id: str
-    gradients: Dict[str, TensorPayload]
+    format: str = "raw_b64"
+    gradients: Dict[str, Dict[str, Any]]
     num_clients: int = 1
     status: str = "ok"
 
@@ -81,17 +80,14 @@ async def submit_gradients(
     Stores the gradient payload. For Phase 2 (single client), this
     immediately makes the result available for retrieval.
     """
-    # Convert Pydantic models to plain dicts for storage
-    raw_gradients: Dict[str, Any] = {
-        name: tensor.model_dump()
-        for name, tensor in body.gradients.items()
-    }
-
     aggregator.submit(
         job_id=job_id,
         round_num=body.round_num,
         client_id=body.client_id,
-        gradients=raw_gradients,
+        gradients={
+            "format": body.format,
+            "tensors": body.gradients,
+        },
     )
 
     return SubmitResponse(
@@ -116,24 +112,28 @@ async def get_result(
     Raises:
         404: If no submission exists for ``(job_id, round_num)``.
     """
-    payload = aggregator.get_result(job_id=job_id, round_num=round_num)
+    stored = aggregator.get_result(job_id=job_id, round_num=round_num)
 
-    if payload is None:
+    if stored is None:
         raise HTTPException(
             status_code=404,
             detail=f"No gradient submission found for job={job_id} round={round_num}.",
         )
 
-    # Reconstruct as Pydantic models for response validation
-    gradients = {
-        name: TensorPayload(**tensor_meta)
-        for name, tensor_meta in payload.items()
-    }
+    # stored is now {"format": "...", "tensors": {...}}
+    if isinstance(stored, dict) and "format" in stored and "tensors" in stored:
+        fmt = stored["format"]
+        tensors = stored["tensors"]
+    else:
+        # Backward-compat: raw tensor dict
+        fmt = "raw_b64"
+        tensors = stored
 
     return AggregationResult(
         round_num=round_num,
         job_id=job_id,
-        gradients=gradients,
+        format=fmt,
+        gradients=tensors,
         num_clients=aggregator.client_count(job_id, round_num),
         status="ok",
     )

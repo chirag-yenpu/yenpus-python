@@ -209,9 +209,16 @@ class Job:
         epochs_per_round: int,
         callback: Optional[Callable],
     ) -> Adapter:
-        """Real training path: LocalTrainer + RoundManager + Hub."""
+        """Real training path: LocalTrainer + RoundManager + Hub.
+
+        Privacy stack assembled per ``self.mode``:
+          - ``"none"``     → raw gradients (testing only)
+          - ``"standard"`` → DP noise + top-k/INT8 compression (default)
+          - ``"hyperfl"``  → HyperFL encoder + DP noise + compression (BFSI)
+        """
         import asyncio as _asyncio
         from yenpus.config import get_config
+        from yenpus.privacy import Compressor, DPEngine, HyperEncoder
         from yenpus.trainer import GradientExtractor, LocalTrainer, RoundManager
 
         loop = _asyncio.get_running_loop()
@@ -230,14 +237,47 @@ class Job:
         await loop.run_in_executor(None, trainer.load_model)
         print("    Model ready ✓\n")
 
+        # ── Build privacy stack per mode ──────────────────────────────
+        dp_engine = None
+        compressor = None
+        hyper_encoder = None
+
+        if self.mode == "standard":
+            dp_engine = DPEngine(
+                target_epsilon=self.epsilon,
+                total_rounds=rounds,
+                clip_norm=1.0,
+                seed=self.seed,
+            )
+            compressor = Compressor(top_k_percent=0.10)
+            print(f"    Privacy : standard (DP ε={self.epsilon}, top-k 10%, INT8)")
+        elif self.mode == "hyperfl":
+            hyper_encoder = HyperEncoder(encoded_dim=64, seed=self.seed)
+            dp_engine = DPEngine(
+                target_epsilon=self.epsilon,
+                total_rounds=rounds,
+                clip_norm=1.0,
+                seed=self.seed,
+            )
+            compressor = Compressor(top_k_percent=0.10)
+            print(f"    Privacy : hyperfl (encoder dim=64, DP ε={self.epsilon}, top-k 10%)")
+        else:
+            print(f"    Privacy : none  ⚠ (raw gradients — testing only)")
+        print()
+
         extractor = GradientExtractor()
         round_manager = RoundManager(
             trainer=trainer,
             extractor=extractor,
             hub_url=config.hub_url,
             job_id=self.job_id,
+            dp_engine=dp_engine,
+            compressor=compressor,
+            hyper_encoder=hyper_encoder,
         )
 
+        # ε accounting: use DPEngine's RDP accountant if available,
+        # else fall back to uniform per-round allocation.
         epsilon_per_round = self.epsilon / rounds
         epsilon_spent = 0.0
         start_time = time.time()
@@ -247,15 +287,25 @@ class Job:
                 round_num=round_num,
                 epochs_per_round=epochs_per_round,
             )
-            epsilon_spent += epsilon_per_round
+
+            if dp_engine is not None:
+                epsilon_spent = round_result.epsilon_spent
+            else:
+                epsilon_spent += epsilon_per_round
             epsilon_remaining = max(0.0, self.epsilon - epsilon_spent)
             elapsed = time.time() - start_time
 
+            comp_str = (
+                f"comp={round_result.compression_ratio:.1f}× "
+                if round_result.compression_ratio > 1.01
+                else ""
+            )
             print(
                 f"  Round {round_num:>3}/{rounds}  "
                 f"loss={round_result.loss:.4f}  "
                 f"ε_spent={epsilon_spent:.4f}  "
                 f"ε_left={epsilon_remaining:.4f}  "
+                f"{comp_str}"
                 f"grads={round_result.gradients_sent}  "
                 f"[{elapsed:.1f}s]"
             )

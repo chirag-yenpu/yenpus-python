@@ -43,6 +43,11 @@ dmypy.json
 # Model caches
 ~/.yenpus/models/
 
+# Generated adapters from demo runs
+client_adapters/
+adapters/
+payloads/
+
 # IDE
 .vscode/
 .idea/
