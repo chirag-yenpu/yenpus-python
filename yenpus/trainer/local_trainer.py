@@ -15,13 +15,54 @@ from yenpus.exceptions import JobError
 
 logger = logging.getLogger(__name__)
 
-# Models supported in Phase 2 with their default LoRA target modules
+# Per-model LoRA target modules. When a model_id isn't here, we auto-detect
+# from the architecture name prefix via _ARCH_TARGET_MODULES below.
 _DEFAULT_TARGET_MODULES: Dict[str, List[str]] = {
+    # OpenAI GPT-2 family (uses Conv1D `c_attn` for fused QKV)
     "distilgpt2": ["c_attn"],
     "gpt2": ["c_attn"],
     "gpt2-medium": ["c_attn"],
     "gpt2-large": ["c_attn"],
+    # EleutherAI Pythia (GPTNeoX architecture — fused QKV)
+    "EleutherAI/pythia-70m": ["query_key_value"],
+    "EleutherAI/pythia-160m": ["query_key_value"],
+    "EleutherAI/pythia-410m": ["query_key_value"],
+    # Qwen 2.5 (LLaMA-like with separate q/k/v projections)
+    "Qwen/Qwen2.5-0.5B": ["q_proj", "v_proj"],
+    "Qwen/Qwen2.5-0.5B-Instruct": ["q_proj", "v_proj"],
+    "Qwen/Qwen2.5-1.5B-Instruct": ["q_proj", "v_proj"],
+    # TinyLlama (LLaMA architecture)
+    "TinyLlama/TinyLlama-1.1B-Chat-v1.0": ["q_proj", "v_proj"],
+    # Microsoft Phi-2 (Phi architecture)
+    "microsoft/phi-2": ["q_proj", "v_proj"],
+    # Llama 3.2 family
+    "meta-llama/Llama-3.2-1B": ["q_proj", "v_proj"],
+    "meta-llama/Llama-3.2-3B": ["q_proj", "v_proj"],
 }
+
+# Architecture-based fallback when model_id isn't in the table above.
+# Matched by case-insensitive substring of the model_id.
+_ARCH_TARGET_MODULES: List[tuple] = [
+    ("pythia", ["query_key_value"]),
+    ("gpt-neox", ["query_key_value"]),
+    ("gpt2", ["c_attn"]),
+    ("qwen", ["q_proj", "v_proj"]),
+    ("llama", ["q_proj", "v_proj"]),
+    ("mistral", ["q_proj", "v_proj"]),
+    ("phi", ["q_proj", "v_proj"]),
+    ("falcon", ["query_key_value"]),
+]
+
+
+def _resolve_target_modules(model_id: str) -> List[str]:
+    """Resolve LoRA target modules for a model — explicit map first, then heuristic."""
+    if model_id in _DEFAULT_TARGET_MODULES:
+        return _DEFAULT_TARGET_MODULES[model_id]
+    lower = model_id.lower()
+    for keyword, modules in _ARCH_TARGET_MODULES:
+        if keyword in lower:
+            return modules
+    return ["q_proj", "v_proj"]
 
 
 @dataclass
@@ -81,11 +122,11 @@ class LocalTrainer:
         self.learning_rate = learning_rate
         self.device = torch.device(device)
 
-        # Resolve target modules
+        # Resolve target modules (explicit map → architecture heuristic)
         if target_modules is not None:
             self.target_modules = target_modules
         else:
-            self.target_modules = _DEFAULT_TARGET_MODULES.get(model_id, ["q_proj", "v_proj"])
+            self.target_modules = _resolve_target_modules(model_id)
 
         self.model: Optional[torch.nn.Module] = None
         self.tokenizer: Optional[AutoTokenizer] = None

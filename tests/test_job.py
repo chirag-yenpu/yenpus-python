@@ -46,11 +46,23 @@ class TestJobCreation:
         assert job.rank == 4  # llama-3.2-1b registry default
 
     def test_byom_model_uses_defaults(self, data_dir):
-        """Unknown model name should be treated as BYOM and use sensible defaults."""
+        """Unknown model: rank/alpha use BYOM defaults; target_modules
+        is left to LocalTrainer auto-detection."""
         job = Job(model="some/custom-hf-model", dataset=data_dir)
         assert job.rank == 8
         assert job.alpha == 16.0
-        assert job.target_modules == ["q_proj", "v_proj"]
+        assert job.target_modules is None  # auto-detect at training time
+        assert job._target_modules_user_set is False
+
+    def test_byom_model_explicit_target_modules(self, data_dir):
+        """User-explicit target_modules are preserved for BYOM."""
+        job = Job(
+            model="some/custom-hf-model",
+            dataset=data_dir,
+            target_modules=["custom_module"],
+        )
+        assert job.target_modules == ["custom_module"]
+        assert job._target_modules_user_set is True
 
     def test_invalid_epsilon_raises(self, data_dir):
         with pytest.raises(PrivacyError):

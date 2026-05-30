@@ -101,6 +101,10 @@ class Job:
                     f"Dataset directory not found: {self.dataset}"
                 )
 
+        # Track whether the user explicitly set target_modules so that
+        # LocalTrainer can auto-detect when they didn't.
+        self._target_modules_user_set = self.target_modules is not None
+
         # Apply model-registry defaults for rank/alpha/target_modules
         if self.model_config is not None:
             if self.rank is None:
@@ -110,13 +114,13 @@ class Job:
             if self.target_modules is None:
                 self.target_modules = list(self.model_config.default_target_modules)
         else:
-            # Sensible BYOM defaults
+            # BYOM: only apply rank/alpha defaults — let LocalTrainer
+            # auto-detect target_modules from the model architecture.
             if self.rank is None:
                 self.rank = 8
             if self.alpha is None:
                 self.alpha = 16.0
-            if self.target_modules is None:
-                self.target_modules = ["q_proj", "v_proj"]
+            # target_modules stays None for BYOM; LocalTrainer will auto-resolve
 
         # Auto-generate job ID
         self.job_id = f"job_{uuid.uuid4().hex[:12]}"
@@ -165,10 +169,23 @@ class Job:
         # Resolve HF model ID (registry or BYOM)
         hf_model_id = self.model_config.hf_id if self.model_config else self.model
 
-        # Phase 2: real training path for supported demo models
-        PHASE2_REAL_MODELS = {"distilgpt2", "gpt2", "gpt2-medium", "gpt2-large"}
+        # Real training path: supported open-source models that LocalTrainer
+        # can handle out-of-the-box (auto-detects LoRA target modules).
+        REAL_TRAINER_MODELS = {
+            # GPT-2 family
+            "distilgpt2", "gpt2", "gpt2-medium", "gpt2-large",
+            # EleutherAI Pythia
+            "EleutherAI/pythia-70m", "EleutherAI/pythia-160m", "EleutherAI/pythia-410m",
+            # Qwen 2.5
+            "Qwen/Qwen2.5-0.5B", "Qwen/Qwen2.5-0.5B-Instruct",
+            "Qwen/Qwen2.5-1.5B-Instruct",
+            # TinyLlama
+            "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+            # Microsoft Phi
+            "microsoft/phi-2",
+        }
         use_real_trainer = (
-            hf_model_id in PHASE2_REAL_MODELS or self.model in PHASE2_REAL_MODELS
+            hf_model_id in REAL_TRAINER_MODELS or self.model in REAL_TRAINER_MODELS
         )
 
         logger.info(
@@ -224,12 +241,18 @@ class Job:
         loop = _asyncio.get_running_loop()
         config = get_config()
 
+        # Pass target_modules only if user explicitly set them; otherwise
+        # let LocalTrainer auto-detect from the model architecture.
+        trainer_target_modules = (
+            self.target_modules if self._target_modules_user_set else None
+        )
+
         trainer = LocalTrainer(
             model_id=hf_model_id,
             data_dir=self.dataset,
             rank=self.rank,
             alpha=self.alpha,
-            target_modules=self.target_modules,
+            target_modules=trainer_target_modules,
             seed=self.seed,
         )
 
