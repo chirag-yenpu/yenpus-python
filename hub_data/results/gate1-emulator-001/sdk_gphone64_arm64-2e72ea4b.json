@@ -1,0 +1,18 @@
+{
+  "job_id": "gate1-emulator-001",
+  "device_id": "sdk_gphone64_arm64-2e72ea4b",
+  "device_model": "sdk_gphone64_arm64",
+  "android_version": "16",
+  "passed": true,
+  "metrics": {
+    "cosine_similarity": 1.0,
+    "max_abs_error": 8.34465e-07,
+    "forward_time_ms": 1.234084,
+    "backward_time_ms": 1.2785,
+    "total_time_ms": 10.481416
+  },
+  "gradient_hash_sha256": "bcbb504393be77ee760de9cb283f54626fbab0d097cd45b74af3d36811ac586e",
+  "signature": null,
+  "notes": null,
+  "received_at_unix": 1785349556.786932
+}

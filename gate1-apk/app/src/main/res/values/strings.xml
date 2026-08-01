@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YenPUs Gate 1</string>
+    <string name="hub_url_hint">Hub URL (e.g. http://ec2-ip:8000)</string>
+    <string name="job_id_hint">Job ID (e.g. gate1-poc-test-001)</string>
+    <string name="run_button">Run Gate 1 Validation</string>
+    <string name="idle_status">Ready. Enter Hub URL + Job ID, then tap Run.</string>
+</resources>

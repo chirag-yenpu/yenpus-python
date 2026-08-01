@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="pass_green">#2ECC40</color>
+    <color name="fail_red">#FF4136</color>
+    <color name="running_yellow">#FFDC00</color>
+    <color name="idle_gray">#AAAAAA</color>
+</resources>

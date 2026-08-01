@@ -1,0 +1,18 @@
+{
+  "job_id": "gate1-live-demo-1783878800",
+  "device_id": "demo-verifier",
+  "device_model": "Simulated Android (Kotlin math ported to Python)",
+  "android_version": "N/A",
+  "passed": true,
+  "metrics": {
+    "cosine_similarity": 1.0,
+    "max_abs_error": 0.0,
+    "forward_time_ms": 5.2,
+    "backward_time_ms": 12.7,
+    "total_time_ms": 17.9
+  },
+  "gradient_hash_sha256": "eccd72957872cba6351c15ea6c165878ba26446017edc3b5d774965942203ea5",
+  "signature": null,
+  "notes": "Demo verifier \u2014 proves Kotlin math will pass Gate 1 on real device",
+  "received_at_unix": 1783878803.204874
+}

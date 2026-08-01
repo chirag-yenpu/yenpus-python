@@ -11,8 +11,11 @@ Or in Python:
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from hub_server.aggregator import GradientAggregator
+from hub_server.gate1_routes import router as gate1_router
+from hub_server.payload_routes import router as payload_router
 from hub_server.routes import get_aggregator, router
 
 # ------------------------------------------------------------------ #
@@ -48,14 +51,24 @@ def create_app() -> FastAPI:
 
     application = FastAPI(
         title="YenPUs Local Hub",
-        version="0.1.0",
+        version="0.2.0",
         description=(
-            "Local gradient aggregation server for single-model training. "
-            "Receives LoRA gradients from the SDK, returns aggregated result."
+            "Local gradient aggregation server for single-model training + "
+            "Gate 1 payload/result endpoints for APK validation."
         ),
         lifespan=lifespan,
     )
+    # Allow the APK (and browsers, and curl from anywhere) to hit the Hub.
+    # For POC only — production would restrict origins.
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     application.include_router(router)
+    application.include_router(payload_router)
+    application.include_router(gate1_router)
     return application
 
 

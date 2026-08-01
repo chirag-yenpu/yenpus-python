@@ -141,6 +141,74 @@ class TestPayloadGenerator:
 
             assert generator.verify_artifacts(artifacts)
 
+    def test_gate1_artifacts_spec_compliance(self):
+        """Gate 1 artifacts match Impl Doc v2.0 §2.1 spec."""
+        import json
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            generator = PayloadGenerator(seed=42)
+            artifacts = generator.generate_gate1_artifacts(
+                in_features=768,
+                out_features=768,
+                rank=8,
+                alpha=16.0,
+                batch_size=1,
+                seq_len=128,
+                output_dir=Path(tmpdir),
+            )
+
+            # All three required Gate 1 files exist with correct names
+            assert artifacts["lora_fragment"].name == "lora_fragment.onnx"
+            assert artifacts["activation_input"].name == "activation_input.bin"
+            assert artifacts["reference_gradient"].name == "reference_gradient.bin"
+            assert all(p.exists() for p in artifacts.values())
+
+            # activation_input.bin is raw little-endian float32 of correct shape
+            act = np.fromfile(artifacts["activation_input"], dtype="<f4")
+            assert act.size == 1 * 128 * 768
+            assert act.dtype == np.float32
+
+            # reference_gradient.bin is raw little-endian float32, shape [rank, out]
+            grad = np.fromfile(artifacts["reference_gradient"], dtype="<f4")
+            assert grad.size == 8 * 768
+            assert grad.dtype == np.float32
+
+            # Manifest is well-formed
+            manifest = json.loads(artifacts["manifest"].read_text())
+            assert manifest["spec_version"] == "2.0"
+            assert manifest["activation_input"]["byte_order"] == "little_endian"
+            assert manifest["reference_gradient"]["byte_order"] == "little_endian"
+            assert manifest["lora_fragment"]["quantized"] is True
+
+    def test_gate1_onnx_is_int8_quantized(self):
+        """The lora_fragment.onnx must contain INT8-quantized weights."""
+        import onnx
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            generator = PayloadGenerator(seed=42)
+            artifacts = generator.generate_gate1_artifacts(
+                output_dir=Path(tmpdir), quantize_int8=True
+            )
+            model = onnx.load(str(artifacts["lora_fragment"]))
+            weight_types = {
+                onnx.TensorProto.DataType.Name(init.data_type)
+                for init in model.graph.initializer
+            }
+            # INT8 quantization should produce at least one INT8 weight tensor
+            assert "INT8" in weight_types
+
+    def test_gate1_reproducible_with_same_seed(self):
+        """Same seed → byte-identical artifacts (deterministic for CI)."""
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            gen1 = PayloadGenerator(seed=42)
+            gen2 = PayloadGenerator(seed=42)
+            art1 = gen1.generate_gate1_artifacts(output_dir=Path(tmp1))
+            art2 = gen2.generate_gate1_artifacts(output_dir=Path(tmp2))
+
+            assert art1["activation_input"].read_bytes() == art2["activation_input"].read_bytes()
+            assert art1["reference_gradient"].read_bytes() == art2["reference_gradient"].read_bytes()
+
     @pytest.mark.slow
     def test_mistral_fragment_generation(self):
         """Test generating fragment from actual Mistral model (slow test)."""
